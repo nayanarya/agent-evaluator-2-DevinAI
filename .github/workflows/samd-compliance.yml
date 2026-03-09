@@ -1,0 +1,110 @@
+name: SAMD Compliance Check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  samd-compliance:
+    name: SAMD Compliance Agent
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run SAMD Compliance Agent
+        id: compliance
+        run: |
+          echo "Running SAMD Compliance Agent..."
+          python samd-compliance-agent/compliance_checker.py \
+            --project-dir . \
+            --output console
+          echo ""
+          echo "---"
+          echo ""
+          echo "Generating Markdown report..."
+          python samd-compliance-agent/compliance_checker.py \
+            --project-dir . \
+            --output markdown \
+            --output-file compliance-report.md
+        continue-on-error: true
+
+      - name: Upload Compliance Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: samd-compliance-report
+          path: compliance-report.md
+
+      - name: Post Compliance Report to PR
+        if: github.event_name == 'pull_request' && always()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            let report = '';
+            try {
+              report = fs.readFileSync('compliance-report.md', 'utf8');
+            } catch (e) {
+              report = '## SAMD Compliance Report\n\nFailed to generate report. Check workflow logs.';
+            }
+
+            // Find existing comment
+            const comments = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+            });
+            const botComment = comments.data.find(c =>
+              c.body.includes('SAMD Compliance Report')
+            );
+
+            const body = report;
+
+            if (botComment) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: botComment.id,
+                body: body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body: body,
+              });
+            }
+
+      - name: Check compliance result
+        run: |
+          python samd-compliance-agent/compliance_checker.py \
+            --project-dir . \
+            --output json | python3 -c "
+          import sys, json
+          data = json.load(sys.stdin)
+          score = data['compliance_score']
+          print(f'Compliance Score: {score}%')
+          if score < 50:
+              print('WARNING: Non-compliant. Critical issues must be addressed.')
+              sys.exit(1)
+          elif score < 80:
+              print('INFO: Partially compliant. Review warnings and failures.')
+          else:
+              print('SUCCESS: Compliant.')
+          "
+        continue-on-error: true
